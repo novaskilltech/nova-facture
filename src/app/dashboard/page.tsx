@@ -6,20 +6,51 @@ import { StatusFilter } from "@/components/StatusFilter"
 import { Prisma } from "@prisma/client"
 import { EntityFilter } from "@/components/EntityFilter"
 import { SearchInput } from "@/components/SearchInput"
+import { InvoiceAdvancedFilters } from "@/components/InvoiceAdvancedFilters"
+import { parseInvoiceDetails } from "@/lib/invoiceUtils"
 
 export default async function DashboardPage({
   searchParams,
 }: {
-  searchParams: Promise<{ sortBy?: string; sortOrder?: string; status?: string; entityId?: string; page?: string; search?: string }>
+  searchParams: Promise<{
+    sortBy?: string
+    sortOrder?: string
+    status?: string
+    entityId?: string
+    page?: string
+    search?: string
+    roomType?: string
+    breakfast?: string
+    dateFrom?: string
+    dateTo?: string
+    dateType?: string
+  }>
 }) {
   await requireAuth()
 
-  const { sortBy, sortOrder, status, entityId, page: pageParam, search } = await searchParams
+  const {
+    sortBy,
+    sortOrder,
+    status,
+    entityId,
+    page: pageParam,
+    search,
+    roomType,
+    breakfast,
+    dateFrom,
+    dateTo,
+    dateType,
+  } = await searchParams
 
   const orderField = sortBy || "createdAt"
   const orderDirection = sortOrder === "asc" ? "asc" : "desc"
   const filterStatus = status || "all"
   const filterEntityId = entityId || "all"
+  const filterRoomType = roomType || "all"
+  const filterBreakfast = breakfast || "all"
+  const filterDateFrom = dateFrom || ""
+  const filterDateTo = dateTo || ""
+  const filterDateType = dateType || "stay"
   const currentPage = Number(pageParam) || 1
   const searchQuery = search || ""
 
@@ -115,9 +146,75 @@ export default async function DashboardPage({
     remainingToRefund: remainingToRefundAmount,
   }
 
-  const filteredInvoices = filterStatus === "all"
-    ? entityFilteredInvoices
-    : entityFilteredInvoices.filter((i) => i.status === filterStatus)
+  // Enrichissement de chaque facture avec les détails analysés (chambre, petit-déj, séjour)
+  const enrichedInvoices = entityFilteredInvoices.map((inv) => ({
+    ...inv,
+    details: parseInvoiceDetails(inv.description, inv.periodStart, inv.periodEnd),
+  }))
+
+  // Préparation des bornes de dates pour le filtrage
+  let fromDateObj: Date | null = null
+  let toDateObj: Date | null = null
+  if (filterDateFrom) {
+    fromDateObj = new Date(filterDateFrom)
+    fromDateObj.setHours(0, 0, 0, 0)
+  }
+  if (filterDateTo) {
+    toDateObj = new Date(filterDateTo)
+    toDateObj.setHours(23, 59, 59, 999)
+  }
+
+  // Filtrage combiné : Statut + Chambre + Petit-déjeuner + Dates
+  const filteredInvoices = enrichedInvoices.filter((inv) => {
+    // 1. Filtre Statut
+    if (filterStatus !== "all" && inv.status !== filterStatus) {
+      return false
+    }
+
+    // 2. Filtre Type de Chambre
+    if (filterRoomType !== "all") {
+      if (inv.details.roomType !== filterRoomType) {
+        return false
+      }
+    }
+
+    // 3. Filtre Formule Petit-Déjeuner
+    if (filterBreakfast === "included") {
+      if (!inv.details.hasBreakfast) return false
+    } else if (filterBreakfast === "none") {
+      if (inv.details.hasBreakfast) return false
+    }
+
+    // 4. Filtre Plage de Dates
+    if (fromDateObj || toDateObj) {
+      if (filterDateType === "stay") {
+        if (inv.periodStart) {
+          const pStart = new Date(inv.periodStart)
+          const pEnd = inv.periodEnd ? new Date(inv.periodEnd) : pStart
+
+          if (fromDateObj && toDateObj) {
+            if (pStart > toDateObj || pEnd < fromDateObj) return false
+          } else if (fromDateObj) {
+            if (pEnd < fromDateObj) return false
+          } else if (toDateObj) {
+            if (pStart > toDateObj) return false
+          }
+        } else {
+          // Repli sur date de facture si la facture n'a pas de dates de séjour enregistrées
+          const invDate = new Date(inv.date)
+          if (fromDateObj && invDate < fromDateObj) return false
+          if (toDateObj && invDate > toDateObj) return false
+        }
+      } else {
+        // Filtrage strict par date de facture
+        const invDate = new Date(inv.date)
+        if (fromDateObj && invDate < fromDateObj) return false
+        if (toDateObj && invDate > toDateObj) return false
+      }
+    }
+
+    return true
+  })
 
   const limit = 20
   const totalInvoices = filteredInvoices.length
@@ -135,10 +232,15 @@ export default async function DashboardPage({
     if (status && status !== "all") params.set("status", status)
     if (entityId && entityId !== "all") params.set("entityId", entityId)
     if (searchQuery) params.set("search", searchQuery)
+    if (roomType && roomType !== "all") params.set("roomType", roomType)
+    if (breakfast && breakfast !== "all") params.set("breakfast", breakfast)
+    if (dateFrom) params.set("dateFrom", dateFrom)
+    if (dateTo) params.set("dateTo", dateTo)
+    if (dateType && dateType !== "stay") params.set("dateType", dateType)
     if (page > 1) params.set("page", String(page))
 
     for (const [key, value] of Object.entries(newParams)) {
-      if (value === undefined || value === null) {
+      if (value === undefined || value === null || value === "" || value === "all") {
         params.delete(key)
       } else {
         params.set(key, String(value))
@@ -318,7 +420,7 @@ export default async function DashboardPage({
           </div>
         </div>
 
-        {/* Tableau des Factures Épuré */}
+        {/* Tableau des Factures Épuré avec Filtres Avancés */}
         <div className="bg-white rounded-2xl border border-slate-100 shadow-premium overflow-hidden">
           <div className="p-4 border-b border-slate-100 flex flex-col gap-4 sm:p-6 lg:flex-row lg:items-center lg:justify-between lg:gap-3">
             <div className="flex flex-wrap items-center gap-3 sm:gap-4">
@@ -333,6 +435,17 @@ export default async function DashboardPage({
               </Link>
             </div>
           </div>
+
+          {/* Module Filtres Avancés : Type de Chambre, Petits-déjeuners, Dates de séjour */}
+          <InvoiceAdvancedFilters
+            currentRoomType={filterRoomType}
+            currentBreakfast={filterBreakfast}
+            currentDateFrom={filterDateFrom}
+            currentDateTo={filterDateTo}
+            currentDateType={filterDateType}
+            totalCount={entityFilteredInvoices.length}
+            filteredCount={filteredInvoices.length}
+          />
           
           <div className="p-4 md:hidden flex flex-wrap items-center gap-2 bg-slate-50/50 border-b border-slate-100 text-xs text-slate-500">
             <span className="font-semibold mr-1">Trier :</span>
@@ -348,7 +461,7 @@ export default async function DashboardPage({
           </div>
           
           <div className="hidden overflow-x-auto md:block">
-            <table className="w-full min-w-[860px] text-left border-collapse">
+            <table className="w-full min-w-[960px] text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-100 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/50">
                   <th className="p-4 pl-6">
@@ -358,9 +471,10 @@ export default async function DashboardPage({
                   </th>
                   <th className="p-4">Société Émettrice</th>
                   <th className="p-4">Client / Payeur</th>
+                  <th className="p-4">Chambre &amp; Formule</th>
                   <th className="p-4">
                     <Link href={buildUrl({ sortBy: "date", sortOrder: orderField === 'date' && orderDirection === 'asc' ? 'desc' : 'asc', page: 1 })} className="hover:underline flex items-center gap-1 select-none">
-                      Date de Facture {orderField === 'date' ? (orderDirection === 'asc' ? '▲' : '▼') : ''}
+                      Dates {orderField === 'date' ? (orderDirection === 'asc' ? '▲' : '▼') : ''}
                     </Link>
                   </th>
                   <th className="p-4 text-right">
@@ -379,8 +493,8 @@ export default async function DashboardPage({
               <tbody className="divide-y divide-slate-100 text-sm font-medium">
                 {invoices.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="p-12 text-center text-slate-400">
-                      Aucune facture. Créez votre première facture pour commencer.
+                    <td colSpan={8} className="p-12 text-center text-slate-400">
+                      Aucune facture trouvée pour ces critères de recherche.
                     </td>
                   </tr>
                 ) : (
@@ -393,8 +507,29 @@ export default async function DashboardPage({
                           ? `${invoice.client.firstName} ${invoice.client.lastName}`
                           : invoice.client.lastName)}
                       </td>
+                      <td className="p-4">
+                        <div className="flex flex-col gap-1 items-start">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <RoomBadge roomType={invoice.details.roomType} label={invoice.details.roomLabel} />
+                            {invoice.details.hasBreakfast ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                                ☕ Petit déj. inclus
+                              </span>
+                            ) : (
+                              <span className="text-[11px] text-slate-400">Sans petit-déj.</span>
+                            )}
+                          </div>
+                        </div>
+                      </td>
                       <td className="p-4 text-slate-500">
-                        {new Date(invoice.date).toLocaleDateString("fr-FR", { day: 'numeric', month: 'short', year: 'numeric' })}
+                        <div className="leading-tight">
+                          <p>{new Date(invoice.date).toLocaleDateString("fr-FR", { day: 'numeric', month: 'short', year: 'numeric' })}</p>
+                          {invoice.details.stayPeriodLabel && (
+                            <p className="text-[11px] text-blue-600 font-semibold mt-0.5 whitespace-nowrap">
+                              ✈️ {invoice.details.stayPeriodLabel}
+                            </p>
+                          )}
+                        </div>
                       </td>
                       <td className="p-4 text-right font-bold text-slate-900">
                         {invoice.totalTTC.toLocaleString("fr-FR", { minimumFractionDigits: 2 })} €
@@ -416,10 +551,11 @@ export default async function DashboardPage({
               </tbody>
             </table>
           </div>
+
           <div className="divide-y divide-slate-100 md:hidden">
             {invoices.length === 0 ? (
               <p className="p-8 text-center text-sm text-slate-400">
-                Aucune facture. Créez votre première facture pour commencer.
+                Aucune facture trouvée pour ces critères de recherche.
               </p>
             ) : (
               invoices.map((invoice) => (
@@ -439,7 +575,23 @@ export default async function DashboardPage({
                     </div>
                     <StatusBadge status={invoice.status} />
                   </div>
-                  <div className="mt-4 flex items-end justify-between gap-3 text-sm">
+
+                  {/* Badges Chambre & Petit déjeuner sur Mobile */}
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                    <RoomBadge roomType={invoice.details.roomType} label={invoice.details.roomLabel} />
+                    {invoice.details.hasBreakfast && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                        ☕ Petit déj. inclus
+                      </span>
+                    )}
+                    {invoice.details.stayPeriodLabel && (
+                      <span className="text-[11px] text-blue-600 font-semibold">
+                        ✈️ {invoice.details.stayPeriodLabel}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="mt-3 flex items-end justify-between gap-3 text-sm">
                     <div className="min-w-0">
                       <p className="truncate text-slate-500">{invoice.entity.commercialName}</p>
                       <p className="text-slate-400">
@@ -505,6 +657,36 @@ export default async function DashboardPage({
         </div>
       </main>
     </div>
+  )
+}
+
+function RoomBadge({ roomType, label }: { roomType: string; label: string }) {
+  if (!roomType || roomType === "other") return null
+
+  const styles: Record<string, string> = {
+    single: "bg-blue-50 text-blue-700 border-blue-200/80",
+    double: "bg-emerald-50 text-emerald-700 border-emerald-200/80",
+    triple: "bg-amber-50 text-amber-700 border-amber-200/80",
+    quad: "bg-indigo-50 text-indigo-700 border-indigo-200/80",
+    quintuple: "bg-purple-50 text-purple-700 border-purple-200/80",
+  }
+
+  const icons: Record<string, string> = {
+    single: "👤 Single",
+    double: "👥 Double",
+    triple: "👥👤 Triple",
+    quad: "👥👥 Quadruple",
+    quintuple: "👥👥👤 Quintuple",
+  }
+
+  return (
+    <span
+      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-xs font-bold border ${
+        styles[roomType] || "bg-slate-50 text-slate-700 border-slate-200"
+      }`}
+    >
+      {icons[roomType] || label}
+    </span>
   )
 }
 
