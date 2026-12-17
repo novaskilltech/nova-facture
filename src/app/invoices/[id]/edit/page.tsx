@@ -5,6 +5,8 @@ import { useState, useEffect } from "react"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { AppHeader } from "@/components/AppHeader"
+import { PassportScannerButton } from "@/components/PassportScannerButton"
+import { formatTravelerEntry, parseTravelerEntry, PassportScanResult } from "@/lib/passportParser"
 
 interface Entity {
   id: string
@@ -180,6 +182,7 @@ interface BuildDescriptionParams {
   customProducts: CustomProduct[]
   showTravelers?: boolean
   travelerNames?: string[]
+  travelerPassports?: string[]
   showCityDates?: boolean
   medinaStart?: string
   medinaEnd?: string
@@ -210,6 +213,7 @@ function buildProductDescription(params: BuildDescriptionParams) {
     customProducts,
     showTravelers,
     travelerNames,
+    travelerPassports,
     showCityDates,
     medinaStart,
     medinaEnd,
@@ -319,9 +323,11 @@ function buildProductDescription(params: BuildDescriptionParams) {
   }
 
   if (showTravelers && travelerNames && travelerNames.length > 0) {
-    const validNames = travelerNames.filter((name) => name.trim() !== "")
-    if (validNames.length > 0) {
-      lines.push(`Voyageurs: ${validNames.join(", ")}`)
+    const validEntries = travelerNames
+      .map((name, idx) => formatTravelerEntry(name, travelerPassports?.[idx]))
+      .filter((entry) => entry !== "")
+    if (validEntries.length > 0) {
+      lines.push(`Voyageurs: ${validEntries.join(", ")}`)
     }
   }
 
@@ -358,6 +364,7 @@ function parseInvoiceDescription(description: string) {
     customProducts: [] as CustomProduct[],
     showTravelers: false,
     travelerNames: [] as string[],
+    travelerPassports: [] as string[],
     showCityDates: false,
     medinaStart: "",
     medinaEnd: "",
@@ -452,7 +459,9 @@ function parseInvoiceDescription(description: string) {
   const travelersMatch = description.match(/Voyageurs:\s*([^\r\n]+)/)
   if (travelersMatch) {
     result.showTravelers = true
-    result.travelerNames = travelersMatch[1].split(",").map(t => t.trim())
+    const parsedEntries = travelersMatch[1].split(",").map((t) => parseTravelerEntry(t))
+    result.travelerNames = parsedEntries.map((e) => e.name)
+    result.travelerPassports = parsedEntries.map((e) => e.passportNumber)
   }
 
   if (description.includes("Produits additionnels :")) {
@@ -530,6 +539,8 @@ export default function EditInvoicePage({
 
   const [showTravelers, setShowTravelers] = useState(false)
   const [travelerNames, setTravelerNames] = useState<string[]>([])
+  const [travelerPassports, setTravelerPassports] = useState<string[]>([])
+  const [passportScanError, setPassportScanError] = useState("")
 
   const [showCityDates, setShowCityDates] = useState(false)
   const [medinaStart, setMedinaStart] = useState("")
@@ -552,6 +563,17 @@ export default function EditInvoicePage({
   useEffect(() => {
     const qty = parseInt(quantity, 10) || 1
     setTravelerNames((prev) => {
+      const next = [...prev]
+      if (next.length < qty) {
+        while (next.length < qty) {
+          next.push("")
+        }
+      } else if (next.length > qty) {
+        next.splice(qty)
+      }
+      return next
+    })
+    setTravelerPassports((prev) => {
       const next = [...prev]
       if (next.length < qty) {
         while (next.length < qty) {
@@ -620,6 +642,7 @@ export default function EditInvoicePage({
       setCustomProducts(parsed.customProducts)
       setShowTravelers(parsed.showTravelers)
       setTravelerNames(parsed.travelerNames)
+      setTravelerPassports(parsed.travelerPassports || [])
       setShowCityDates(parsed.showCityDates || false)
       setMedinaStart(parsed.medinaStart || "")
       setMedinaEnd(parsed.medinaEnd || "")
@@ -713,6 +736,7 @@ export default function EditInvoicePage({
         customProducts,
         showTravelers,
         travelerNames,
+        travelerPassports,
         showCityDates,
         medinaStart,
         medinaEnd,
@@ -745,6 +769,7 @@ export default function EditInvoicePage({
     customProducts,
     showTravelers,
     travelerNames,
+    travelerPassports,
     showCityDates,
     medinaStart,
     medinaEnd,
@@ -1229,12 +1254,41 @@ export default function EditInvoicePage({
                 {showTravelers && (
                   <div className="mt-4 border-t pt-4">
                     <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
-                      <h4 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-                        Nom des voyageurs
-                        <span className="text-xs font-normal text-slate-500">
-                          ({quantity} voyageur{parseInt(quantity, 10) > 1 ? "s" : ""})
-                        </span>
-                      </h4>
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <h4 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                          Nom des voyageurs &amp; Passeports
+                          <span className="text-xs font-normal text-slate-500">
+                            ({quantity} voyageur{parseInt(quantity, 10) > 1 ? "s" : ""})
+                          </span>
+                        </h4>
+                        <PassportScannerButton
+                          multiple
+                          label="Scanner passeport(s)"
+                          onError={(msg) => setPassportScanError(msg)}
+                          onScanned={(results: PassportScanResult[]) => {
+                            setPassportScanError("")
+                            setShowTravelers(true)
+                            const nextNames = [...travelerNames]
+                            const nextPassports = [...travelerPassports]
+                            for (const res of results) {
+                              const fullName = [res.firstName, res.lastName].filter(Boolean).join(" ").trim()
+                              const emptyIdx = nextNames.findIndex((n, idx) => !n.trim() && !(nextPassports[idx] || "").trim())
+                              if (emptyIdx !== -1) {
+                                nextNames[emptyIdx] = fullName
+                                nextPassports[emptyIdx] = res.passportNumber
+                              } else {
+                                nextNames.push(fullName)
+                                nextPassports.push(res.passportNumber)
+                              }
+                            }
+                            setTravelerNames(nextNames)
+                            setTravelerPassports(nextPassports)
+                            if (nextNames.length > (parseInt(quantity, 10) || 1)) {
+                              setQuantity(String(nextNames.length))
+                            }
+                          }}
+                        />
+                      </div>
                       <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1">
                         <label className="text-xs font-medium text-slate-700">Nombre de pèlerins :</label>
                         <input
@@ -1269,12 +1323,36 @@ export default function EditInvoicePage({
                         </button>
                       </div>
                     </div>
+                    {passportScanError && (
+                      <div className="mb-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                        {passportScanError}
+                      </div>
+                    )}
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       {travelerNames.map((name, i) => (
-                        <div key={i}>
-                          <label className="block text-xs font-medium text-gray-500 mb-1">
-                            Voyageur {i + 1}
-                          </label>
+                        <div key={i} className="rounded-lg border border-slate-200 bg-slate-50/50 p-3 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="block text-xs font-semibold text-slate-600">
+                              Voyageur {i + 1}
+                            </label>
+                            <PassportScannerButton
+                              compact
+                              label="Scanner"
+                              onError={(msg) => setPassportScanError(msg)}
+                              onScanned={(results: PassportScanResult[]) => {
+                                setPassportScanError("")
+                                const first = results[0]
+                                if (!first) return
+                                const fullName = [first.firstName, first.lastName].filter(Boolean).join(" ").trim()
+                                const newNames = [...travelerNames]
+                                const newPassports = [...travelerPassports]
+                                newNames[i] = fullName || newNames[i]
+                                newPassports[i] = first.passportNumber || newPassports[i] || ""
+                                setTravelerNames(newNames)
+                                setTravelerPassports(newPassports)
+                              }}
+                            />
+                          </div>
                           <input
                             type="text"
                             value={name}
@@ -1283,9 +1361,20 @@ export default function EditInvoicePage({
                               newNames[i] = e.target.value
                               setTravelerNames(newNames)
                             }}
-                            placeholder={`Nom complet du voyageur ${i + 1}`}
-                            className="w-full px-3 py-2 border rounded-md text-sm"
+                            placeholder={`Prénom et NOM du voyageur ${i + 1}`}
+                            className="w-full px-3 py-1.5 border bg-white rounded-md text-sm"
                             required
+                          />
+                          <input
+                            type="text"
+                            value={travelerPassports[i] || ""}
+                            onChange={(e) => {
+                              const newPassports = [...travelerPassports]
+                              newPassports[i] = e.target.value.toUpperCase()
+                              setTravelerPassports(newPassports)
+                            }}
+                            placeholder="N° Passeport (optionnel, ex: 19AB12345)"
+                            className="w-full px-3 py-1.5 border bg-white rounded-md text-xs font-mono uppercase text-slate-700"
                           />
                         </div>
                       ))}

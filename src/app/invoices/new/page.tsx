@@ -4,6 +4,10 @@ import { useState, useEffect, Suspense } from "react"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
 import { AppHeader } from "@/components/AppHeader"
+import { PassportScannerButton } from "@/components/PassportScannerButton"
+import { WhatsAppAssistantCard } from "@/components/WhatsAppAssistantCard"
+import type { WhatsAppExtractedData } from "@/lib/whatsappParser"
+import { formatTravelerEntry, parseTravelerEntry, PassportScanResult } from "@/lib/passportParser"
 
 interface Entity {
   id: string
@@ -180,6 +184,7 @@ interface BuildDescriptionParams {
   customProducts: CustomProduct[]
   showTravelers?: boolean
   travelerNames?: string[]
+  travelerPassports?: string[]
   showCityDates?: boolean
   medinaStart?: string
   medinaEnd?: string
@@ -210,6 +215,7 @@ function buildProductDescription(params: BuildDescriptionParams) {
     customProducts,
     showTravelers,
     travelerNames,
+    travelerPassports,
     showCityDates,
     medinaStart,
     medinaEnd,
@@ -319,9 +325,11 @@ function buildProductDescription(params: BuildDescriptionParams) {
   }
 
   if (showTravelers && travelerNames && travelerNames.length > 0) {
-    const validNames = travelerNames.filter((name) => name.trim() !== "")
-    if (validNames.length > 0) {
-      lines.push(`Voyageurs: ${validNames.join(", ")}`)
+    const validEntries = travelerNames
+      .map((name, idx) => formatTravelerEntry(name, travelerPassports?.[idx]))
+      .filter((entry) => entry !== "")
+    if (validEntries.length > 0) {
+      lines.push(`Voyageurs: ${validEntries.join(", ")}`)
     }
   }
 
@@ -358,6 +366,7 @@ function parseInvoiceDescription(description: string) {
     customProducts: [] as CustomProduct[],
     showTravelers: false,
     travelerNames: [] as string[],
+    travelerPassports: [] as string[],
     showCityDates: false,
     medinaStart: "",
     medinaEnd: "",
@@ -452,7 +461,9 @@ function parseInvoiceDescription(description: string) {
   const travelersMatch = description.match(/Voyageurs:\s*([^\r\n]+)/)
   if (travelersMatch) {
     result.showTravelers = true
-    result.travelerNames = travelersMatch[1].split(",").map(t => t.trim())
+    const parsedEntries = travelersMatch[1].split(",").map((t) => parseTravelerEntry(t))
+    result.travelerNames = parsedEntries.map((e) => e.name)
+    result.travelerPassports = parsedEntries.map((e) => e.passportNumber)
   }
 
   if (description.includes("Produits additionnels :")) {
@@ -527,6 +538,8 @@ function NewInvoiceForm() {
 
   const [showTravelers, setShowTravelers] = useState(false)
   const [travelerNames, setTravelerNames] = useState<string[]>([])
+  const [travelerPassports, setTravelerPassports] = useState<string[]>([])
+  const [passportScanError, setPassportScanError] = useState("")
 
   const [showCityDates, setShowCityDates] = useState(false)
   const [medinaStart, setMedinaStart] = useState("")
@@ -549,6 +562,17 @@ function NewInvoiceForm() {
   useEffect(() => {
     const qty = parseInt(quantity, 10) || 1
     setTravelerNames((prev) => {
+      const next = [...prev]
+      if (next.length < qty) {
+        while (next.length < qty) {
+          next.push("")
+        }
+      } else if (next.length > qty) {
+        next.splice(qty)
+      }
+      return next
+    })
+    setTravelerPassports((prev) => {
       const next = [...prev]
       if (next.length < qty) {
         while (next.length < qty) {
@@ -604,6 +628,7 @@ function NewInvoiceForm() {
         setCustomProducts(parsed.customProducts)
         setShowTravelers(parsed.showTravelers)
         setTravelerNames(parsed.travelerNames)
+        setTravelerPassports(parsed.travelerPassports || [])
         setShowCityDates(parsed.showCityDates || false)
         setMedinaStart(parsed.medinaStart || "")
         setMedinaEnd(parsed.medinaEnd || "")
@@ -714,6 +739,7 @@ function NewInvoiceForm() {
         customProducts,
         showTravelers,
         travelerNames,
+        travelerPassports,
         showCityDates,
         medinaStart,
         medinaEnd,
@@ -746,6 +772,7 @@ function NewInvoiceForm() {
     customProducts,
     showTravelers,
     travelerNames,
+    travelerPassports,
     showCityDates,
     medinaStart,
     medinaEnd,
@@ -754,6 +781,113 @@ function NewInvoiceForm() {
     hotelDetails,
     guideDetails,
   ])
+
+  const handleApplyWhatsApp = async (data: WhatsAppExtractedData) => {
+    // 1. Sélectionner ou créer le client/payeur automatiquement
+    const { client: c, invoice: inv } = data
+    let matchedClientId = ""
+
+    if (c.email) {
+      const byEmail = clients.find(
+        (existing) => existing.email && existing.email.toLowerCase() === c.email.toLowerCase()
+      )
+      if (byEmail) matchedClientId = byEmail.id
+    }
+
+    if (!matchedClientId && c.lastName) {
+      const byName = clients.find(
+        (existing) =>
+          existing.lastName.toLowerCase() === c.lastName.toLowerCase() &&
+          (existing.firstName || "").toLowerCase() === (c.firstName || "").toLowerCase()
+      )
+      if (byName) matchedClientId = byName.id
+    }
+
+    if (!matchedClientId && c.lastName) {
+      const res = await fetch("/api/clients", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          lastName: c.lastName,
+          firstName: c.firstName || null,
+          email: c.email || null,
+          phone: c.phone || null,
+          address: c.address || null,
+          postalCode: c.postalCode || null,
+          city: c.city || null,
+          country: c.country || "France",
+        }),
+      })
+      if (res.ok) {
+        const created = await res.json()
+        setClients((prev) => [created, ...prev])
+        matchedClientId = created.id
+      } else if (res.status === 409) {
+        // Rafraîchir la liste et retrouver le client existant
+        const listRes = await fetch("/api/clients")
+        if (listRes.ok) {
+          const freshClients: Client[] = await listRes.json()
+          setClients(freshClients)
+          const found = freshClients.find(
+            (x) =>
+              (c.email && x.email?.toLowerCase() === c.email.toLowerCase()) ||
+              x.lastName.toLowerCase() === c.lastName.toLowerCase()
+          )
+          if (found) matchedClientId = found.id
+        }
+      }
+    }
+
+    if (matchedClientId) {
+      setSelectedClient(matchedClientId)
+    } else if (c.email || c.address || c.postalCode || c.city || c.phone || c.firstName || c.lastName) {
+      setNewClient({
+        lastName: c.lastName || "",
+        firstName: c.firstName || "",
+        company: "",
+        email: c.email || "",
+        phone: c.phone || "",
+        address: c.address || "",
+        postalCode: c.postalCode || "",
+        city: c.city || "",
+      })
+      setNewClientModal(true)
+    }
+
+    // Sélectionner automatiquement la première société s'il n'y en a aucune sélectionnée
+    if (!selectedEntity && entities.length > 0) {
+      setSelectedEntity(entities[0].id)
+    }
+
+    // 2. Pré-remplir les informations du séjour et les voyageurs
+    if (inv.roomType) setRoomType(inv.roomType)
+    if (typeof inv.includeBreakfast === "boolean") setIncludeBreakfast(inv.includeBreakfast)
+    if (inv.departureAirport) {
+      const known = departureAirports.filter((a) => a !== "Autre")
+      const exact = known.find((a) => a.toLowerCase() === inv.departureAirport!.toLowerCase())
+      if (exact) {
+        setDepartureAirport(exact)
+      } else {
+        setCustomAirport(inv.departureAirport)
+        setDepartureAirport(inv.departureAirport)
+      }
+    }
+    if (inv.periodStart) setPeriodStart(inv.periodStart)
+    if (inv.periodEnd) setPeriodEnd(inv.periodEnd)
+
+    if (inv.travelers && inv.travelers.length > 0) {
+      setShowTravelers(true)
+      setQuantity(String(inv.travelers.length))
+      setTravelerNames(inv.travelers.map((t) => t.fullName))
+      setTravelerPassports(inv.travelers.map((t) => t.passportNumber || ""))
+    } else if (inv.quantity && inv.quantity > 0) {
+      setQuantity(String(inv.quantity))
+    }
+
+    if (inv.notes) {
+      setNotes((prev) => (prev ? `${prev}\n${inv.notes}` : inv.notes!))
+    }
+  }
 
   const entity = entities.find((e) => e.id === selectedEntity)
   const availablePaymentMethods = entity
@@ -890,6 +1024,8 @@ function NewInvoiceForm() {
 
       <main className="mx-auto max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
         <h2 className="mb-6 text-2xl font-bold">Nouvelle facture</h2>
+
+        <WhatsAppAssistantCard onApply={handleApplyWhatsApp} />
 
         {error && (
           <div className="bg-red-50 border border-red-200 text-red-700 p-4 rounded-md mb-6">
@@ -1222,12 +1358,41 @@ function NewInvoiceForm() {
                 {showTravelers && (
                   <div className="mt-4 border-t pt-4">
                     <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
-                      <h4 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-                        Nom des voyageurs
-                        <span className="text-xs font-normal text-slate-500">
-                          ({quantity} voyageur{parseInt(quantity, 10) > 1 ? "s" : ""})
-                        </span>
-                      </h4>
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <h4 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                          Nom des voyageurs &amp; Passeports
+                          <span className="text-xs font-normal text-slate-500">
+                            ({quantity} voyageur{parseInt(quantity, 10) > 1 ? "s" : ""})
+                          </span>
+                        </h4>
+                        <PassportScannerButton
+                          multiple
+                          label="Scanner passeport(s)"
+                          onError={(msg) => setPassportScanError(msg)}
+                          onScanned={(results: PassportScanResult[]) => {
+                            setPassportScanError("")
+                            setShowTravelers(true)
+                            const nextNames = [...travelerNames]
+                            const nextPassports = [...travelerPassports]
+                            for (const res of results) {
+                              const fullName = [res.firstName, res.lastName].filter(Boolean).join(" ").trim()
+                              const emptyIdx = nextNames.findIndex((n, idx) => !n.trim() && !(nextPassports[idx] || "").trim())
+                              if (emptyIdx !== -1) {
+                                nextNames[emptyIdx] = fullName
+                                nextPassports[emptyIdx] = res.passportNumber
+                              } else {
+                                nextNames.push(fullName)
+                                nextPassports.push(res.passportNumber)
+                              }
+                            }
+                            setTravelerNames(nextNames)
+                            setTravelerPassports(nextPassports)
+                            if (nextNames.length > (parseInt(quantity, 10) || 1)) {
+                              setQuantity(String(nextNames.length))
+                            }
+                          }}
+                        />
+                      </div>
                       <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1">
                         <label className="text-xs font-medium text-slate-700">Nombre de pèlerins :</label>
                         <input
@@ -1262,12 +1427,36 @@ function NewInvoiceForm() {
                         </button>
                       </div>
                     </div>
+                    {passportScanError && (
+                      <div className="mb-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                        {passportScanError}
+                      </div>
+                    )}
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       {travelerNames.map((name, i) => (
-                        <div key={i}>
-                          <label className="block text-xs font-medium text-gray-500 mb-1">
-                            Voyageur {i + 1}
-                          </label>
+                        <div key={i} className="rounded-lg border border-slate-200 bg-slate-50/50 p-3 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="block text-xs font-semibold text-slate-600">
+                              Voyageur {i + 1}
+                            </label>
+                            <PassportScannerButton
+                              compact
+                              label="Scanner"
+                              onError={(msg) => setPassportScanError(msg)}
+                              onScanned={(results: PassportScanResult[]) => {
+                                setPassportScanError("")
+                                const first = results[0]
+                                if (!first) return
+                                const fullName = [first.firstName, first.lastName].filter(Boolean).join(" ").trim()
+                                const newNames = [...travelerNames]
+                                const newPassports = [...travelerPassports]
+                                newNames[i] = fullName || newNames[i]
+                                newPassports[i] = first.passportNumber || newPassports[i] || ""
+                                setTravelerNames(newNames)
+                                setTravelerPassports(newPassports)
+                              }}
+                            />
+                          </div>
                           <input
                             type="text"
                             value={name}
@@ -1276,9 +1465,20 @@ function NewInvoiceForm() {
                               newNames[i] = e.target.value
                               setTravelerNames(newNames)
                             }}
-                            placeholder={`Nom complet du voyageur ${i + 1}`}
-                            className="w-full px-3 py-2 border rounded-md text-sm"
+                            placeholder={`Prénom et NOM du voyageur ${i + 1}`}
+                            className="w-full px-3 py-1.5 border bg-white rounded-md text-sm"
                             required
+                          />
+                          <input
+                            type="text"
+                            value={travelerPassports[i] || ""}
+                            onChange={(e) => {
+                              const newPassports = [...travelerPassports]
+                              newPassports[i] = e.target.value.toUpperCase()
+                              setTravelerPassports(newPassports)
+                            }}
+                            placeholder="N° Passeport (optionnel, ex: 19AB12345)"
+                            className="w-full px-3 py-1.5 border bg-white rounded-md text-xs font-mono uppercase text-slate-700"
                           />
                         </div>
                       ))}
